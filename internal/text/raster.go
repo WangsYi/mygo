@@ -434,14 +434,29 @@ func (s *System) rasterizeShadow(f *Font, id uint32, scale, dx float32, shade Sh
 	return GlyphImage{OK: true, X: uint16(x), Y: uint16(y), W: uint16(b.w), H: uint16(b.h), Left: float32(b.left), Top: float32(b.top)}
 }
 
+type settingsVersioner interface {
+	settingsVersion() uint64
+}
+
 // TextParams returns how renderers correct the coverage of glyphs, as
 // the system's settings say, for the frame being painted, and has glyphs
 // on opaque backgrounds take subpixel antialiasing if they ask for it.
 func (s *System) TextParams() scene.TextParams {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, subpixel := s.engine().textParams()
+	eng := s.engine()
+	p, subpixel := eng.textParams()
 	s.subpixel = subpixel
+	if sv, ok := eng.(settingsVersioner); ok {
+		if v := sv.settingsVersion(); v != s.settingsVer {
+			s.settingsVer = v
+			clear(s.glyphs)
+			clear(s.places)
+			clear(s.runs)
+			clear(s.outGlyphs)
+			clear(s.outRuns)
+		}
+	}
 	return p
 }
 

@@ -55,9 +55,62 @@ var (
 	procUserLocaleName  = kernel32DLL.NewProc("GetUserDefaultLocaleName")
 	procPreferredLangs  = kernel32DLL.NewProc("GetUserPreferredUILanguages")
 	procRegGetValue     = syscall.NewLazyDLL(systemDir() + `\advapi32.dll`).NewProc("RegGetValueW")
-	procSystemDirectory = syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
-	procSystemParams    = syscall.NewLazyDLL(systemDir() + `\user32.dll`).NewProc("SystemParametersInfoW")
+	procSystemDirectory  = syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
+	procGetEnvVar        = kernel32DLL.NewProc("GetEnvironmentVariableW")
+	procSystemParams     = syscall.NewLazyDLL(systemDir() + `\user32.dll`).NewProc("SystemParametersInfoW")
+	procGetSystemMetrics = syscall.NewLazyDLL(systemDir() + `\user32.dll`).NewProc("GetSystemMetrics")
 )
+
+const smRemoteSession = 0x1000
+
+var remoteSessionFn = func() bool {
+	r, _, _ := syscall.SyscallN(procGetSystemMetrics.Addr(), smRemoteSession)
+	return r != 0
+}
+
+var envKeyTextSmoothing = [...]uint16{
+	'M', 'Y', 'G', 'O', '_', 'T', 'E', 'X', 'T', '_', 'S', 'M', 'O', 'O', 'T', 'H', 'I', 'N', 'G', 0,
+}
+
+func asciiEqFold(buf []uint16, s string) bool {
+	if len(buf) != len(s) {
+		return false
+	}
+	for i := range s {
+		c := buf[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != uint16(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *dwrite) textSmoothingMode() string {
+	n, _, _ := syscall.SyscallN(procGetEnvVar.Addr(), uintptr(unsafe.Pointer(&envKeyTextSmoothing[0])), uintptr(unsafe.Pointer(&e.envBuf[0])), uintptr(len(e.envBuf)))
+	if n == 0 || int(n) >= len(e.envBuf) {
+		return "auto"
+	}
+	s := e.envBuf[:n]
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n') {
+		s = s[1:]
+	}
+	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t' || s[len(s)-1] == '\r' || s[len(s)-1] == '\n') {
+		s = s[:len(s)-1]
+	}
+	switch {
+	case asciiEqFold(s, "grayscale"):
+		return "grayscale"
+	case asciiEqFold(s, "cleartype"):
+		return "cleartype"
+	case asciiEqFold(s, "system"):
+		return "system"
+	default:
+		return "auto"
+	}
+}
 
 func systemDir() string {
 	buf := make([]uint16, 260)
@@ -438,13 +491,17 @@ type dwrite struct {
 	// the correction renderers apply, whether it smooths fonts with
 	// ClearType, on a panel of blue, green and red subpixels, at what
 	// level, and whether it does not smooth them.
-	settingsRead bool
-	params       uintptr // IDWriteRenderingParams
-	text         scene.TextParams
-	clearType    bool
-	bgr          bool
-	clearLevel   float32
-	aliased      bool
+	settingsRead  bool
+	remoteSession bool
+	smoothingMode string
+	settingsVer   uint64
+	envBuf        [32]uint16
+	params        uintptr // IDWriteRenderingParams
+	text          scene.TextParams
+	clearType     bool
+	bgr           bool
+	clearLevel    float32
+	aliased       bool
 
 	// The fonts the app registers, a collection of them, the family name
 	// of each name they are registered under, and the names they are
@@ -1577,40 +1634,91 @@ func (e *dwrite) run(layout uintptr, u16 []uint16, r dwRun, x float32, index []i
 	return out, x
 }
 
-// settings reads the system's settings for text once: the rendering
-// parameters DirectWrite makes of them (gamma, contrast, ClearType level,
-// pixel geometry) and how the system smooths fonts.
-func (e *dwrite) settings() {
-	if e.settingsRead {
+// refreshSettings re-reads text smoothing parameters when the process has not
+// read them yet, when the session transitions between local and RDP, or when
+// MYGO_TEXT_SMOOTHING changes.
+func (e *dwrite) refreshSettings() {
+	remote := remoteSessionFn()
+	sm := e.textSmoothingMode()
+	if e.settingsRead && e.remoteSession == remote && e.smoothingMode == sm {
 		return
+	}
+	wasRead := e.settingsRead
+	if e.params != 0 {
+		release(e.params)
+		e.params = 0
 	}
 	e.settingsRead = true
+	e.remoteSession = remote
+	e.smoothingMode = sm
+	if wasRead {
+		e.settingsVer++
+	}
 	e.clearLevel = 1
-	if failed(call(e.factory, factoryCreateRenderingParams, uintptr(unsafe.Pointer(&e.params)))) {
-		e.params = 0
-		return
-	}
-	gamma := method[func(uintptr) float32](e.params, paramsGetGamma)(e.params)
-	contrast := method[func(uintptr) float32](e.params, paramsGetEnhancedContrast)(e.params)
-	gray := contrast
-	if p1 := queryInterface(e.params, &iidIDWriteRendParams1); p1 != 0 {
-		gray = method[func(uintptr) float32](p1, params1GetGrayscaleEnhancedContrast)(p1)
-		release(p1)
-	}
-	e.clearLevel = method[func(uintptr) float32](e.params, paramsGetClearTypeLevel)(e.params)
-	geometry := call(e.params, paramsGetPixelGeometry)
-	e.text = scene.TextParams{GammaRatios: scene.GammaRatios(gamma), Contrast: gray, SubpixelContrast: contrast}
-	e.bgr = geometry == pixelGeometryBGR
 	var smooth int32
 	var kind uint32
 	procSystemParams.Call(spiGetFontSmoothing, 0, uintptr(unsafe.Pointer(&smooth)), 0)
 	procSystemParams.Call(spiGetFontSmoothingType, 0, uintptr(unsafe.Pointer(&kind)), 0)
-	e.aliased = smooth == 0 || call(e.params, paramsGetRenderingMode) == renderingModeAliased
-	e.clearType = !e.aliased && kind == feFontSmoothingClearType && geometry != pixelGeometryFlat
+	var geometry uintptr = pixelGeometryFlat
+	paramsAliased := false
+	if failed(call(e.factory, factoryCreateRenderingParams, uintptr(unsafe.Pointer(&e.params)))) {
+		e.params = 0
+		e.text = scene.TextParams{
+			GammaRatios:      scene.GammaRatios(1.8),
+			Contrast:         0.5,
+			SubpixelContrast: 0.5,
+		}
+		e.bgr = false
+	} else {
+		gamma := method[func(uintptr) float32](e.params, paramsGetGamma)(e.params)
+		contrast := method[func(uintptr) float32](e.params, paramsGetEnhancedContrast)(e.params)
+		gray := contrast
+		if p1 := queryInterface(e.params, &iidIDWriteRendParams1); p1 != 0 {
+			gray = method[func(uintptr) float32](p1, params1GetGrayscaleEnhancedContrast)(p1)
+			release(p1)
+		}
+		e.clearLevel = method[func(uintptr) float32](e.params, paramsGetClearTypeLevel)(e.params)
+		geometry = call(e.params, paramsGetPixelGeometry)
+		e.text = scene.TextParams{GammaRatios: scene.GammaRatios(gamma), Contrast: gray, SubpixelContrast: contrast}
+		e.bgr = geometry == pixelGeometryBGR
+		paramsAliased = call(e.params, paramsGetRenderingMode) == renderingModeAliased
+	}
+	switch sm {
+	case "system":
+		e.aliased = smooth == 0 || paramsAliased
+		e.clearType = !e.aliased && kind == feFontSmoothingClearType && geometry != pixelGeometryFlat
+	case "grayscale":
+		e.aliased = false
+		e.clearType = false
+	case "cleartype":
+		e.aliased = false
+		e.clearType = geometry != pixelGeometryFlat
+	default: // "auto"
+		if remote {
+			// On RDP, never fall back to 1-bit aliased text and avoid 3x1
+			// RGB ClearType fringes that H.264/AVC 4:2:0 subsampling mangles.
+			e.aliased = false
+			e.clearType = false
+		} else {
+			e.aliased = smooth == 0 || paramsAliased
+			e.clearType = !e.aliased && kind == feFontSmoothingClearType && geometry != pixelGeometryFlat
+		}
+	}
+}
+
+// settings reads the system's settings for text: the rendering parameters
+// DirectWrite makes of them (gamma, contrast, ClearType level, pixel geometry)
+// and how the system smooths fonts.
+func (e *dwrite) settings() {
+	e.refreshSettings()
+}
+
+func (e *dwrite) settingsVersion() uint64 {
+	return e.settingsVer
 }
 
 func (e *dwrite) textParams() (scene.TextParams, bool) {
-	e.settings()
+	e.refreshSettings()
 	if e.aliased {
 		return scene.TextParams{}, false
 	}
@@ -1646,6 +1754,12 @@ func (e *dwrite) mode(f *Font, scale float32) (mode, gridFit uintptr) {
 	// Glyph run analyses draw no outlines, which large text recommends.
 	if m == renderingModeOutline {
 		m = renderingModeNaturalSymmetric
+	}
+	if e.smoothingMode != "system" {
+		switch uintptr(m) {
+		case renderingModeAliased, renderingModeGDIClassic, renderingModeGDINatural, renderingModeNatural, renderingModeOutline:
+			return renderingModeNaturalSymmetric, gridFitModeDefault
+		}
 	}
 	return uintptr(m), uintptr(g)
 }

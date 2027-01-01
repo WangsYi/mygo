@@ -439,8 +439,9 @@ type System struct {
 	// uiFamily is the family system-ui stands for where the engine does
 	// not know it (SetUIFamily), and rendering the desktop's settings for
 	// rasterizing text, if the app gave them (SetFontRendering).
-	uiFamily  string
-	rendering *[3]string
+	uiFamily    string
+	rendering   *[3]string
+	settingsVer uint64
 	// families are the system's font families as FontFamilies last listed
 	// them, while listed; RegisterFont forgets them, counting familiesGen.
 	families    []FontFamily
